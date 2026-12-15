@@ -1,4 +1,13 @@
-// タッチ操作時のホバー抑止（常設、v4）※全フレームで実行される
+// タッチ操作時のホバー抑止（常設、v6）※全フレームで実行される
+// v6追加: 操作系の二重発火抑止（タップ1回でゲームに二重の入力が届く問題の解消）
+//   タッチ1回では pointer/touch 主経路に加えて、タッチ末尾でブラウザが合成する
+//   互換マウス系（mousedown/mouseup/click/dblclick）も可信入力としてゲームに届く。
+//   通常ボタンでは二重発火は無害だが、トグル系UIでは「開く→閉じる」になる（実測）。
+//   → タッチ運用中（既存ホバー遮断と同じ判定）はポインタ主経路だけ通し、
+//     互換マウス系の操作イベントを Ruffle ステージ上の位置に限り遮断する。
+//     · 素のDOMボタンの唯一経路はclickなので、ステージ外（＝ページ上のDOM）は止めない
+//     · 実マウス運用（由来mouse）は何もかも従来どおり通過
+//     · 実機確認済み（2026-12-15。一時計装[KB-PROBE]は実働確認後に除去）
 //   - 実マウス運用（カーソル表示あり）: ホバーは通常どおり许容する
 //   - タッチ運用（カーソル非表示状態）: ホバー系イベントは由来を問わず抑止する
 //     （カーソル非表示時のmouse*はOS合成＝実カーソル由来ではないため）
@@ -8,7 +17,9 @@
 //     dispatchEvent由来のJS合成イベントではゲームは反応しない（ trusted入力のみ聞く ）。
 //     → 要求をIPCでメインプロセスに送り、CDPで「本物のマウス移動」として打つ（v4）。
 //     DOM合成経路はフォールバックとして残す。
-// 操作イベントそのもの（pointerdown/up/click/touch*）とクリック・ボタン押下は许容する。
+// 操作イベントそのもの（pointerdown/up/touch*）とクリック・ボタン押下は许容する。
+// ただしv6の二重発火抑止（DEDUP_OP_SET）: 互換マウス系の操作イベントのみ、タッチ運用中に
+// Ruffleステージ上の位置なら遮断する（ポインタ主経路を通すので二重目）。それ以外は従来どおり。
 (function() {
   if (typeof window.__kbTouchHoverCleanup === 'function') {
     window.__kbTouchHoverCleanup();
@@ -17,13 +28,26 @@
   var lastMouseHoverTarget = null; // 実マウス運用時にホバーしていた要素（切り替え時に解除対象）
   var lastMousePos = null;
   // 観察するイベント（操作系もホバー系も。単一ハンドラで二重処理を防ぐ）
+  // v6: マウス系の操作系（mousedown/mouseup/click/dblclick）を追加（遮断はDEDUP_OP_SETの規則に従う）
   var LISTEN_TYPES = ['pointerdown', 'pointermove', 'pointerover', 'pointerenter',
                       'pointerleave', 'pointerout', 'pointerup', 'pointercancel',
-                      'mousemove', 'mouseover', 'mouseenter', 'mouseleave', 'mouseout'];
+                      'mousemove', 'mouseover', 'mouseenter', 'mouseleave', 'mouseout',
+                      'mousedown', 'mouseup', 'click', 'dblclick'];
   // 抑止対象（ホバー系）の判定。操作系は抑止しない
   var BLOCK_SET = {};
   ['pointermove', 'pointerover', 'pointerenter', 'pointerleave', 'pointerout',
    'mousemove', 'mouseover', 'mouseenter', 'mouseleave', 'mouseout'].forEach(function(t) { BLOCK_SET[t] = true; });
+  // v6: 操作系の二重発火抑止対象（ブラウザ合成の互換マウス系）。
+  // 　ポインタ主経路を通すので、こちらを落とす。実マウス由来（由来mouse）は対象外。
+  var DEDUP_OP_SET = {};
+  ['mousedown', 'mouseup', 'click', 'dblclick'].forEach(function(t) { DEDUP_OP_SET[t] = true; });
+  // 実装確認（v6）: 対象ノードがRuffleステージ内か。素のDOM要素（ステージ外）は
+  // clickが唯一の経路なので止めてはいけない → 判定できるときだけTrue（迷ったらFalse）
+  var STAGE_SELECTOR = 'ruffle-player, ruffle-embed, ruffle-object, ruffle-html, ruffle-selfhosted, canvas, [class*="ruffle" i], [id*="ruffle" i]';
+  function isStageNode(t) {
+    if (!t || t.nodeType !== 1 || typeof t.closest !== 'function') return false;
+    try { return !!t.closest(STAGE_SELECTOR); } catch (e) { return false; }
+  }
 
   function isSynthetic(e) { return !!e._kbSynthetic; }
 
@@ -124,8 +148,17 @@
   function handler(e) {
     if (isSynthetic(e)) return; // ホバー解除用イベントは通過させる
     observe(e);
-    if (!BLOCK_SET[e.type]) return; // 操作系（pointerdown/up/click等）は许容
-    if (updateOrigin(e) !== 'touch') return; // 実マウス（カーソル表示あり）のホバーは许容
+    var origin = updateOrigin(e);
+    // v6: 単一ジェスチャの二重目を落とす（ポインタ主経路のみ通過させる）
+    if (DEDUP_OP_SET[e.type] && origin === 'touch' && isStageNode(e.target)) {
+      e.stopImmediatePropagation();
+      if (e.cancelable) {
+        e.preventDefault();
+      }
+      return;
+    }
+    if (!BLOCK_SET[e.type]) return; // 操作系（pointerdown/up等）は许容
+    if (origin !== 'touch') return; // 実マウス（カーソル表示あり）のホバーは许容
     // ボタンが押まれている＝ドラッグの操作パイプライン（操作でありホバーではない）→ 什么都许容。
     // （ドラッグは press→move→release の列で完結する。ここでmove/overを止めると
     //   ゲームAS3のドラッグ機構が壊れ、ドロップ先が列表本体＝「レシピ消去」になる＝実測の不具合）

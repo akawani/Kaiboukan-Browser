@@ -10,6 +10,15 @@
 //  v4から不変:
 //  1. タッチ運用（直前ポインターがtouch）のホバー（ボタン非押下）は由来を問わず遮断
 //  2. 実マウス→タッチ切り替え時の解除要求。実行はCDP trusted入力（判定と要求だけを担当）
+//
+// v6追加（操作系二重発火の抑止。フィルタの判定検証＝位置づけは既存と同じ。
+//   dispatchEventは非可信なので「ゲームの反応」は写さない。実機側の実流確認は
+//   一時計装[KB-PROBE]で実施済み（2026-12-15・確認後に計装は除去））:
+//  - タッチ運用中、Ruffleステージ上の位置への互換マウス系操作（mousedown/mouseup/click/dblclick）は遮断
+//    （Ruffle組み込み要素相当＝ruffle-playerタグ/canvasで代替。判定子はtouchhover.jsのSTAGE_SELECTOR）
+//  - タッチ運用中、ステージ外（素のDOMボタン。clickが唯一の経路）は従来どおり通過
+//  - 実マウス運用（由来mouse）は従来どおりすべて通過
+//  - タップ（動かずに離された）での解除要求は従来どおり発火（v4/v5の動作・不変）
 const { app, BrowserWindow } = require('electron');
 const fs = require('fs');
 const path = require('path');
@@ -19,6 +28,8 @@ const FILTER = fs.readFileSync(path.join(__dirname, '..', 'touchhover.js'), 'utf
 
 const PAGE = `<!doctype html><html><head></head><body style="margin:0">
 <div id="target" style="width:400px;height:400px;background:#eee"></div>
+<ruffle-player id="rufflehost" style="display:block;width:200px;height:200px;background:#888"><canvas id="rufflecanvas" width="200" height="200" style="display:block"></canvas></ruffle-player>
+<div id="plainbtn" style="width:200px;height:200px;background:#7f7"></div>
 <script>
 window.__counts = { native: {}, synth: {} };
 window.__clearRequests = 0;
@@ -38,6 +49,23 @@ window.__dispP = function(type, pt, x, y, buttons) {
 };
 window.__dispM = function(type, x, y) {
   document.getElementById('target').dispatchEvent(
+    new MouseEvent(type, { bubbles: true, clientX: x, clientY: y }));
+};
+// v6: 要素別の通過カウントと、要素指定のディスパッチャ（Ruffle相当/素のDOM）
+window.__elcounts = {};
+var ELTYPES = ['pointerdown','pointerup','pointerover','mousedown','mouseup','click','dblclick'];
+['rufflehost','rufflecanvas','plainbtn'].forEach(function(id) {
+  var el = document.getElementById(id); var store = {}; window.__elcounts[id] = store;
+  ELTYPES.forEach(function(type) {
+    el.addEventListener(type, function(e) { store[type] = (store[type] || 0) + 1; });
+  });
+});
+window.__dispP2 = function(id, type, pt, x, y) {
+  document.getElementById(id).dispatchEvent(
+    new PointerEvent(type, { bubbles: true, pointerType: pt, clientX: x, clientY: y }));
+};
+window.__dispM2 = function(id, type, x, y) {
+  document.getElementById(id).dispatchEvent(
     new MouseEvent(type, { bubbles: true, clientX: x, clientY: y }));
 };
 </script>
@@ -132,6 +160,53 @@ app.whenReady().then(async () => {
   await js(win, "window.__dispP('pointerover','touch',100,200)");
   await settle();
   allPass &= check('クリーンアップ後はtouch由来でも届く', await native('pointerover'), 4);
+
+  // ===== v6: 操作系二重発火の抑止（フィルタの判定検証） =====
+  // クリーンアップ後に再適用＝状態初期化（直前ポインター種別nullから開始）
+  const elcount = async (id, type) => JSON.parse(await js(win, "JSON.stringify(window.__elcounts['" + id + "'])"))[type] || 0;
+  await js(win, FILTER);
+
+  // 主経路（タッチのポインタ列）でタッチ運用を確立する。主経路は何もしない
+  await js(win, "window.__dispP2('rufflecanvas','pointerdown','touch',100,100)");
+  await js(win, "window.__dispP2('rufflecanvas','pointerup','touch',100,100)"); // 無移動＝タップ
+  await settle();
+  allPass &= check('v6:タッチpointerdown（ステージ内）は许容', await elcount('rufflecanvas', 'pointerdown'), 1);
+  allPass &= check('v6:タッチpointerup（ステージ内）は许容', await elcount('rufflecanvas', 'pointerup'), 1);
+  allPass &= check('v6:タップでの解除要求は従来どおり発火（v4/v5不変・2→3）', await clearRequests(), 3);
+
+  // 二重目＝ブラウザ合成の互換マウス系。ステージ上の位置は遮断（主経路のみ通す）
+  await js(win, "window.__dispM2('rufflecanvas','mousedown',100,100)");
+  await js(win, "window.__dispM2('rufflecanvas','mouseup',100,100)");
+  await js(win, "window.__dispM2('rufflecanvas','click',100,100)");
+  await js(win, "window.__dispM2('rufflecanvas','dblclick',100,100)");
+  await js(win, "window.__dispM2('rufflehost','click',50,50)"); // 組み込み要素自身の位置
+  await settle();
+  allPass &= check('v6:タッチ運用中・ステージ上のmousedownは遮断', await elcount('rufflecanvas', 'mousedown'), 0);
+  allPass &= check('v6:同 mouseup', await elcount('rufflecanvas', 'mouseup'), 0);
+  allPass &= check('v6:同 click', await elcount('rufflecanvas', 'click'), 0);
+  allPass &= check('v6:同 dblclick', await elcount('rufflecanvas', 'dblclick'), 0);
+  allPass &= check('v6:同（Ruffle組み込み要素自身の位置）', await elcount('rufflehost', 'click'), 0);
+
+  // ステージ外（素のDOM要素）は従来どおり许容（ページ上のDOMボタンの唯一経路はclick）
+  await js(win, "window.__dispM2('plainbtn','click',100,100)");
+  await settle();
+  allPass &= check('v6:タッチ運用中・素のDOM要素（ステージ外）のclickは许容', await elcount('plainbtn', 'click'), 1);
+
+  // 実マウス運用: 由来mouseは何もかも许容（v4から不変）
+  await js(win, "window.__dispP2('rufflecanvas','pointerover','mouse',100,100)");
+  await js(win, "window.__dispM2('rufflecanvas','click',100,100)");
+  await settle();
+  allPass &= check('v6:実マウス運用のmouse由来pointeroverは许容', await elcount('rufflecanvas', 'pointerover'), 1);
+  allPass &= check('v6:実マウス運用のmouse由来clickは许容', await elcount('rufflecanvas', 'click'), 1);
+
+  // 実マウス→タッチ復帰: 切り替え解除要求（既存機構・不変）。その後のステージ上clickは再び遮断
+  await js(win, "window.__dispP2('plainbtn','pointerdown','touch',20,20)");
+  await settle();
+  allPass &= check('v6:切り替え解除要求は従来どおり（3→4）', await clearRequests(), 4);
+  allPass &= check('v6:タッチpointerdown（ステージ外の素のDOM）は许容', await elcount('plainbtn', 'pointerdown'), 1);
+  await js(win, "window.__dispM2('rufflecanvas','click',100,100)");
+  await settle();
+  allPass &= check('v6:タッチ復帰後のステージ上clickは遮断（1のまま）', await elcount('rufflecanvas', 'click'), 1);
 
   console.log(JSON.stringify({ overall: allPass ? 'ALL PASS' : 'FAIL' }));
   app.exit(allPass ? 0 : 1);
