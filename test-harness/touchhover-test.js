@@ -19,6 +19,16 @@
 //  - タッチ運用中、ステージ外（素のDOMボタン。clickが唯一の経路）は従来どおり通過
 //  - 実マウス運用（由来mouse）は従来どおりすべて通過
 //  - タップ（動かずに離された）での解除要求は従来どおり発火（v4/v5の動作・不変）
+//
+// v7追加（2026-12-16・単発チャネル化の機構テスト。案A＝DOM touch*遮断→実測で無変化＝否定。
+//   案B＝touch由来pointer*遮断→タッチが完全に効かなくなった＝pointer系が唯一の実経路と確定。
+//   分離の余地なし。判定ケース（v7/v8節）は確定後に削除し、確定状態（v6+v6b）のテストのみ残す）
+//
+// v6b追加（2026-12-16・タップ末尾の解除の着弾遅延）:
+//  このスタックではタップ後にゲーム内のマウス位置が動くとロールアウトでトグルUIが閉じる
+//  （開いてからも同様＝実測）。永続カーソルがない公式アプリと同挙動にはなれないため、
+//  着弾を大きく遅延させる設計判断（運用値30秒・対症策。テストはフックで2秒）。
+//  実マウス→タッチ切替時の即時解除（本丸）は不変。テストで両方検証する
 const { app, BrowserWindow } = require('electron');
 const fs = require('fs');
 const path = require('path');
@@ -34,6 +44,7 @@ const PAGE = `<!doctype html><html><head></head><body style="margin:0">
 window.__counts = { native: {}, synth: {} };
 window.__clearRequests = 0;
 window.__kbHoverClearRequest = function() { window.__clearRequests++; };
+window.__kbTapClearDelayMs = 2000; // テストは2秒で回す（運用値30秒はtouchhover.jsの側）
 var TYPES = ['pointerdown','pointerup','pointermove','pointerover','pointerenter','pointerleave','pointerout',
              'mousemove','mouseover','mouseenter','mouseleave','mouseout','mousedown','mouseup','click'];
 var t = document.getElementById('target');
@@ -120,11 +131,13 @@ app.whenReady().then(async () => {
   allPass &= check('touch運用中のpointeroverは遮断', await native('pointerover'), 1);
   allPass &= check('同: pointermove', await native('pointermove'), 1);
 
-  // --- 操作終了: 動かずに離されたタップ → 操作対象の解除を要求する ---
+  // --- 操作終了: 動かずに離されたタップ → 解除要求はv6bにより着弾遅延（約2秒） ---
   await js(win, "window.__dispP('pointerup','touch',120,240)"); // 押し位置(120,240)から無移動＝タップ
   await settle();
   allPass &= check('操作(pointerup)は许容', await native('pointerup'), 1);
-  allPass &= check('タップ終了で解除要求（2回目）', await clearRequests(), 2);
+  allPass &= check('v6b: タップ直後の着弾なし（要求は1＝切替時のみ）', await clearRequests(), 1);
+  await new Promise((r) => setTimeout(r, 2300)); // 遅延着弾を待つ
+  allPass &= check('v6b: タップ解除要求は遅延着弾する（1→2）', await clearRequests(), 2);
 
   // --- ドラッグ列（v5の要点）: 押下→移動→領域内要素へover→離す。什么都许容で、要求しない ---
   await js(win, "window.__dispP('pointerdown','touch',100,100,1)"); // 押下（許容）
@@ -172,7 +185,9 @@ app.whenReady().then(async () => {
   await settle();
   allPass &= check('v6:タッチpointerdown（ステージ内）は许容', await elcount('rufflecanvas', 'pointerdown'), 1);
   allPass &= check('v6:タッチpointerup（ステージ内）は许容', await elcount('rufflecanvas', 'pointerup'), 1);
-  allPass &= check('v6:タップでの解除要求は従来どおり発火（v4/v5不変・2→3）', await clearRequests(), 3);
+  allPass &= check('v6b:タップ直後の着弾なし（v6b前の時点＝2のまま）', await clearRequests(), 2);
+  await new Promise((r) => setTimeout(r, 2300)); // 遅延着弾を待つ
+  allPass &= check('v6b:タップ解除要求は遅延着弾する（2→3）', await clearRequests(), 3);
 
   // 二重目＝ブラウザ合成の互換マウス系。ステージ上の位置は遮断（主経路のみ通す）
   await js(win, "window.__dispM2('rufflecanvas','mousedown',100,100)");
